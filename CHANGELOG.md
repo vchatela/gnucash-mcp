@@ -7,6 +7,8 @@ Entries are terse by design: what changed, one line each, PR numbers where they 
 ### Added
 - **Database-backed books** — `GNUCASH_BOOK_URI` / `--book-uri` serve a book GnuCash keeps in PostgreSQL (or any SQLAlchemy-addressable backend) instead of a SQLite file. Every read and write tool works unchanged. Install the driver with `pip install "gnucash-mcp[postgres]"`. Closes the v1.5 roadmap's "DB backend" item.
 - `_gnc_bool` — one coercion for GnuCash's INTEGER flag columns (`placeholder`, `hidden`, `enabled`, `is_closed`, `active`, the entry `*_taxable` / `*_taxincluded` pair), with a contract test. PostgreSQL rejects a Python bool where SQLite coerced it silently.
+- `num` — GnuCash's transaction number is settable per row on `create_transactions` (a `num` column) and `update_transactions` (a `num` column, clearable); `get_transaction` / `list_transactions(verbose)` return it. It is the field GnuCash uses to pair a refund with the expense it gives back.
+- `dry_run` on `update_transactions`, `replace_splits`, and `void_transaction` — each validates and reports what would change (`would_update` / `unchanged`, `would_replace` with before/after split tables, `would_void`) without writing. Audit entries tag these rehearsals `(dry run)`.
 
 ### Changed
 - URI mode is single-book by construction: `switch_book`, demo books, and the multi-book write disarm are all governed by the (empty) path list, so none of them needed a special case. Setting both `GNUCASH_BOOK_PATH` and `GNUCASH_BOOK_URI` is a startup error.

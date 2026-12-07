@@ -244,6 +244,7 @@ def register(mcp, get_book) -> None:
     def void_transaction(
         guid: TransactionGuid,
         reason: str,
+        dry_run: bool = False,
     ) -> str:
         """Void a transaction (proper accounting void, not delete).
 
@@ -254,9 +255,14 @@ def register(mcp, get_book) -> None:
         Args:
             guid: Transaction GUID to void (32-character hex string, or 8+ char prefix)
             reason: Reason for voiding (required for audit trail)
+            dry_run: Validate and report what would be voided (status
+                ``would_void``, the transaction as it stands, and any
+                reconciled-split warning), writing nothing.
         """
         book = get_book()
-        result = book.void_transaction(guid=guid, reason=reason)
+        result = book.void_transaction(
+            guid=guid, reason=reason, dry_run=dry_run,
+        )
         return _json(result)
 
     @mcp.tool()

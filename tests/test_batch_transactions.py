@@ -1126,3 +1126,100 @@ class TestSignalSweepAmortization:
         )
         assert result["status"] in ("created", "rejected")
         assert sweep_calls["n"] == 1
+
+
+class TestNumColumn:
+    """``num`` — GnuCash's transaction number, per row.
+
+    It is the field that pairs a refund with the expense it gives
+    back (both carry the same Num), so the Ask panel's plans need to
+    set it rather than write the pairing into the notes.
+    """
+
+    def test_num_parses_after_description(self):
+        tsv = (
+            "ref\tdate\tdescription\tnum\tamt1\tacct1\tamt2\tacct2\n"
+            "1\t2026-09-12\tRefund\tCR-42\t18.74\tAssets:Checking"
+            "\t-18.74\tExpenses:Groceries"
+        )
+        rows = _parse_transactions_tsv(tsv)
+        assert rows[0]["num"] == "CR-42"
+        assert rows[0]["splits"] == [
+            {"account": "Assets:Checking", "amount": "18.74"},
+            {"account": "Expenses:Groceries", "amount": "-18.74"},
+        ]
+
+    def test_num_combines_with_notes_and_cur_in_either_order(self):
+        # The header fixes the field order; every order must parse
+        # the same named cells to the same values.
+        for header, cells in (
+            ("num\tnotes\tcur", "CR-42\tback\tEUR"),
+            ("cur\tnum\tnotes", "EUR\tCR-42\tback"),
+            ("notes\tcur\tnum", "back\tEUR\tCR-42"),
+        ):
+            tsv = (
+                f"ref\tdate\tdescription\t{header}"
+                "\tamt1\tacct1\tamt2\tacct2\n"
+                f"1\t2026-09-12\tRefund\t{cells}"
+                "\t18.74\tAssets:Checking\t-18.74\tExpenses:Groceries"
+            )
+            [row] = _parse_transactions_tsv(tsv)
+            assert row["num"] == "CR-42"
+            assert row["notes"] == "back"
+            assert row["currency"] == "EUR"
+
+    def test_duplicate_num_column_rejects(self):
+        with pytest.raises(ValueError, match="duplicate 'num' column"):
+            _parse_transactions_tsv(
+                "ref\tdate\tdescription\tnum\tnum\tamt1\tacct1\tamt2\tacct2\n"
+                "1\t2026-09-12\tX\tA\tB\t1\tAssets:Checking"
+                "\t-1\tExpenses:Groceries"
+            )
+
+    def test_empty_num_cell_leaves_it_unset(self):
+        tsv = (
+            "ref\tdate\tdescription\tnum\tamt1\tacct1\tamt2\tacct2\n"
+            "1\t2026-09-12\tX\t\t-1\tAssets:Checking"
+            "\t1\tExpenses:Groceries"
+        )
+        [row] = _parse_transactions_tsv(tsv)
+        assert "num" not in row
+
+    def test_batch_creates_with_num_and_reads_it_back(self, test_book):
+        gc = GnuCashBook(str(test_book))
+        env = gc.create_transactions([
+            {
+                "ref": "1", "date": date(2026, 9, 12),
+                "description": "Refund", "num": "CR-42",
+                "splits": [
+                    {"account": "Assets:Checking", "amount": "18.74"},
+                    {"account": "Expenses:Groceries", "amount": "-18.74"},
+                ],
+            },
+            _txn(2, "Groceries B", "25.00"),
+        ])
+        rows = {r["ref"]: r for r in _parse(env["results"])}
+        assert rows["1"]["status"] == "created"
+        with_num = gc.get_transaction(rows["1"]["txn_guid"])
+        assert with_num["num"] == "CR-42"
+        # A row that omits it stays unset — no cross-row leak.
+        without = gc.get_transaction(rows["2"]["txn_guid"])
+        assert "num" not in without
+
+    def test_dry_run_reports_num_without_writing(self, test_book):
+        gc = GnuCashBook(str(test_book))
+        env = gc.create_transactions([
+            {
+                "ref": "1", "date": date(2026, 9, 12),
+                "description": "Refund", "num": "CR-42",
+                "splits": [
+                    {"account": "Assets:Checking", "amount": "18.74"},
+                    {"account": "Expenses:Groceries", "amount": "-18.74"},
+                ],
+            },
+        ], dry_run=True)
+        assert env["results"].splitlines()[1].split("\t")[1] == "would_create"
+        assert not [
+            t for t in gc.list_transactions(compact=False)["transactions"]
+            if t["description"] == "Refund"
+        ]

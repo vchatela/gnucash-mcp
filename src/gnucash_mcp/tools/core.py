@@ -34,8 +34,9 @@ def _parse_transactions_tsv(tsv: str) -> list[dict]:
     pairs exactly as before; ``memo`` and/or ``qty`` split columns
     widen each split group accordingly (field order per the header's
     first group); a ``notes`` token in column 4 inserts a
-    per-transaction notes column after ``description``. Unknown or
-    typo'd column names reject with the offending name.
+    per-transaction ``num`` / ``notes`` / ``cur`` columns after
+    ``description``. Unknown or typo'd column names reject with the
+    offending name.
 
     Rows may be ragged (2 splits vs 3). Raises ValueError on a
     missing header, too-few columns, or a split count that doesn't
@@ -91,6 +92,9 @@ def _parse_transactions_tsv(tsv: str) -> list[dict]:
             "description": desc,
             "splits": splits,
         }
+        numi = layout["num_idx"]
+        if numi is not None and len(fields) > numi and fields[numi].strip():
+            txn["num"] = fields[numi].strip()
         ni = layout["notes_idx"]
         if ni is not None and len(fields) > ni and fields[ni].strip():
             txn["notes"] = fields[ni].strip()
@@ -351,6 +355,18 @@ def register(mcp, get_book) -> None:
           is where the RAW statement line goes (provenance, visible
           only in expanded split view). Prefer filling ``notes``
           whenever the description alone doesn't tell the story.
+
+        - PER-TRANSACTION NUM — declare a ``num`` column after
+          ``description`` (in any order with ``notes`` / ``cur``):
+          the cell is GnuCash's transaction number (its Num
+          column, free text — not a ledger-generated id)::
+
+              ref<TAB>date<TAB>description<TAB>num<TAB>amt1<TAB>acct1<TAB>amt2<TAB>acct2
+              1<TAB>2026-09-12<TAB>VIR REMBOURSEMENT BOULANGER<TAB>CR-42<TAB>18.74<TAB>Assets:Checking<TAB>-18.74<TAB>Expenses:Refunds
+
+          Empty cell leaves it unset. Use it to tie a refund to the
+          purchase it gives back (a shared Num is GnuCash's own
+          pairing), or to carry a cheque/reference number.
 
         - PER-TRANSACTION CURRENCY — declare a ``cur`` column after
           ``description`` (before or after ``notes``); an ISO code
@@ -833,34 +849,50 @@ def register(mcp, get_book) -> None:
         updates: str,
         on_error: str = "abort",
         force: bool = False,
+        dry_run: bool = False,
     ) -> str:
         """Update MANY transactions with per-row values (bulk edit).
 
         INPUT — ``updates`` is a TSV block: header ``guid`` plus any
-        of ``description``, ``notes``, ``date`` (at least one), then
-        one row per transaction::
+        of ``description``, ``notes``, ``date``, ``num`` (at least
+        one), then one row per transaction::
 
             guid<TAB>description<TAB>notes
             56926ac2<TAB>PayPal Credit Payment<TAB>Resolved — card payment
             7f0fc117<TAB><TAB>Netflix subscription, $22.10/mo
 
+        ``num`` sets GnuCash's transaction number (its Num column,
+        free text). It is the field that pairs a refund with the
+        expense it gives back when both carry the same value::
+
+            guid<TAB>notes<TAB>num
+            56926ac2<TAB>Refund of the March purchase<TAB>CR-42
+            7f0fc117<TAB>Refunded in September<TAB>CR-42
+
         An EMPTY cell leaves that field UNCHANGED. To blank a field,
         opt in with a ``clear`` column: its cell names the fields to
-        clear on that row (``notes`` or ``description,notes``) —
-        explicit per row, so a sparse batch can never mass-erase by
-        accident. ``date`` is not clearable; a row that sets and
-        clears the same field rejects. Splits and memos are not
-        updatable here (``replace_splits``)::
+        clear on that row (``notes``, ``num``, or a comma-separated
+        list) — explicit per row, so a sparse batch can never
+        mass-erase by accident. ``date`` is not clearable; a row that
+        sets and clears the same field rejects. Splits and memos are
+        not updatable here (``replace_splits``)::
 
             guid<TAB>notes<TAB>clear
             56926ac2<TAB>Verified subscription<TAB>
-            7f0fc117<TAB><TAB>notes
+            7f0fc117<TAB><TAB>notes,num
 
         One book open, one save; ``on_error="abort"`` (default)
         sinks the batch on any bad row, ``"skip"`` keeps good rows.
         Date moves on transactions with reconciled splits are
         rejected per row unless ``force=true`` (they shift the
         transaction out of its reconciled statement period).
+
+        ``dry_run=true`` validates every row and returns what each
+        would change — a ``changes`` column with old → new per
+        field, statuses ``would_update`` / ``unchanged`` /
+        ``rejected`` — and writes nothing. Use it to show the after
+        before anyone applies the batch.
+
         Returns a results TSV keyed by your input guids. This is
         the canonical update tool for one transaction or many (the
         former ``update_transaction`` tool was removed; this
@@ -874,6 +906,7 @@ def register(mcp, get_book) -> None:
                 r["date"] = date.fromisoformat(r["date"])
         result = book.update_transactions(
             updates=rows, on_error=on_error, force=force,
+            dry_run=dry_run,
         )
         return _json(result)
 
@@ -884,6 +917,7 @@ def register(mcp, get_book) -> None:
         guid: TransactionGuid,
         splits: list[SplitInput],
         force: bool = False,
+        dry_run: bool = False,
     ) -> str:
         """Replace all splits in a transaction with a new set.
 
@@ -909,11 +943,15 @@ def register(mcp, get_book) -> None:
             force: Required only when the replacement would CHANGE a
                 reconciled split (or remove splits from lots) —
                 unchanged reconciled legs are preserved without it.
+            dry_run: Validate and return the current and proposed
+                splits (``before`` / ``after`` TSV, status
+                ``would_replace``) without writing anything.
         """
         book = get_book()
         result = book.replace_splits(
             guid=guid,
             splits=_splits_to_dicts(splits),
             force=force,
+            dry_run=dry_run,
         )
         return _json(result)

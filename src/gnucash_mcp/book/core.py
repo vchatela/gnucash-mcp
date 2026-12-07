@@ -3446,6 +3446,7 @@ class CoreMixin:
         trans_date: date | None = None,
         currency: str | None = None,
         notes: str | None = None,
+        num: str | None = None,
         check_duplicates: bool = True,
         force_create: bool = False,
         dry_run: bool = False,
@@ -3461,6 +3462,8 @@ class CoreMixin:
             trans_date: Defaults to today.
             currency: ISO code; defaults to the book default.
             notes: Free-text annotation stored apart from description.
+            num: GnuCash's transaction number (free text; the field
+                the GnuCash register shows in its Num column).
             check_duplicates: Run duplicate detection. Default True.
             force_create: Create even past a HIGH-confidence duplicate.
             dry_run: Validate and return the proposal without writing.
@@ -3679,6 +3682,7 @@ class CoreMixin:
                 currency=trans_currency,
                 description=description,
                 notes=notes,
+                num=num or "",
                 post_date=trans_date,
                 splits=piecash_splits,
             )
@@ -3710,9 +3714,10 @@ class CoreMixin:
         """Create multiple transactions in one atomic save.
 
         Spec: specs/BATCH_TRANSACTION_ENTRY_SPEC.md. Each entry is
-        ``{ref, date (date), description, notes (optional),
-        currency (optional ISO code — the row's transaction
-        currency, defaulting to the book default),
+        ``{ref, date (date), description, notes (optional), num
+        (optional — GnuCash's transaction number), currency
+        (optional ISO code — the row's transaction currency,
+        defaulting to the book default),
         splits: [{account, amount, memo (optional),
         quantity (optional)}]}`` — quantity per the
         ``_validate_transaction_splits`` contract (required iff the
@@ -3834,6 +3839,7 @@ class CoreMixin:
                         "ref": ref,
                         "description": txn["description"],
                         "notes": txn.get("notes") or "",
+                        "num": txn.get("num") or "",
                         "trans_date": txn["date"],
                         "currency": row_currency,
                         "validated": validated,
@@ -4058,6 +4064,7 @@ class CoreMixin:
                     currency=p["currency"],
                     description=p["description"],
                     notes=p["notes"] or None,
+                    num=p["num"] or "",
                     post_date=p["trans_date"],
                     splits=piecash_splits,
                 )
@@ -5926,6 +5933,7 @@ class CoreMixin:
         expected_description: str | None = None,
         expected_date: date | None = None,
         expected_notes: str | None = None,
+        expected_num: str | None = None,
         expected_splits: list[dict] | None = None,
     ) -> None:
         """Re-load the transaction from disk and verify expected
@@ -5965,6 +5973,16 @@ class CoreMixin:
                 raise RuntimeError(
                     f"Transaction write verification failed: "
                     f"notes on disk is {actual_notes!r}, "
+                    f"expected {wanted!r}"
+                )
+
+        if expected_num is not None:
+            actual_num = transaction.num or ""
+            wanted = expected_num if expected_num else ""
+            if actual_num != wanted:
+                raise RuntimeError(
+                    f"Transaction write verification failed: "
+                    f"num on disk is {actual_num!r}, "
                     f"expected {wanted!r}"
                 )
 
@@ -6129,20 +6147,27 @@ class CoreMixin:
         updates: list[dict],
         on_error: str = "abort",
         force: bool = False,
+        dry_run: bool = False,
     ) -> dict:
         """Per-row transaction updates in one book-open / one save.
 
         Each entry: ``{guid, description (optional), notes
-        (optional), date (optional, datetime.date)}`` — absent keys
-        leave the field unchanged (the TSV's empty cells), while an
-        explicit ``""`` clears (produced only by the TSV ``clear``
-        column — an opt-in per-row declaration, so a sparse batch
-        still can never mass-erase by accident).
+        (optional), date (optional, datetime.date), num (optional —
+        GnuCash's transaction number)}`` — absent keys leave the
+        field unchanged (the TSV's empty cells), while an explicit
+        ``""`` clears (produced only by the TSV ``clear`` column —
+        an opt-in per-row declaration, so a sparse batch still can
+        never mass-erase by accident).
 
         ``on_error="abort"`` (default) sinks the batch on any bad
         row; ``"skip"`` keeps the good rows. ``force`` allows date
         moves on transactions with reconciled splits (rejected per
         row otherwise — same gate as ``update_transaction``).
+
+        ``dry_run`` validates every row and reports what would
+        change, writing nothing: the results table carries a
+        ``changes`` column (old → new per field) and statuses
+        ``would_update`` / ``unchanged`` / ``rejected``.
         Returns ``{"results": TSV}`` keyed by the input guid.
         """
         if on_error not in ("abort", "skip"):
@@ -6155,13 +6180,14 @@ class CoreMixin:
             )
 
         by_key: dict = {}
-        with self.open(readonly=False) as book:
+        with self.open(readonly=dry_run) as book:
             prepared = []
             for u in updates:
                 key = u["guid"]
                 try:
                     if not any(
-                        f in u for f in ("description", "notes", "date")
+                        f in u
+                        for f in ("description", "notes", "date", "num")
                     ):
                         raise ValueError(
                             "row changes nothing — every cell empty"
@@ -6192,7 +6218,21 @@ class CoreMixin:
                         "guid": u["guid"], "status": "rejected",
                         "reason": "batch_aborted",
                     }
+                if dry_run:
+                    return self._updates_dry_run_envelope(updates, by_key)
                 return self._updates_envelope(updates, by_key)
+
+            if dry_run:
+                for u, txn in prepared:
+                    changes = self._update_changes(txn, u)
+                    by_key[u["guid"]] = {
+                        "guid": u["guid"],
+                        "status": (
+                            "would_update" if changes else "unchanged"
+                        ),
+                        "changes": "; ".join(changes),
+                    }
+                return self._updates_dry_run_envelope(updates, by_key)
 
             self._stage_audit_before({
                 "transactions": [
@@ -6205,6 +6245,8 @@ class CoreMixin:
                     txn.description = u["description"]
                 if "notes" in u:
                     txn.notes = u["notes"] or None
+                if "num" in u:
+                    txn.num = u["num"] or ""
                 if "date" in u:
                     txn.post_date = u["date"]
 
@@ -6217,24 +6259,104 @@ class CoreMixin:
                     expected_description=u.get("description"),
                     expected_date=u.get("date"),
                     expected_notes=u.get("notes"),
+                    expected_num=u.get("num"),
                 )
                 by_key[u["guid"]] = {
                     "guid": u["guid"], "status": "updated",
                     "description": txn.description,
+                    "num": txn.num or "",
                 }
 
             return self._updates_envelope(updates, by_key)
 
     @staticmethod
+    def _update_changes(txn, u: dict) -> list[str]:
+        """Old → new text for each field a dry-run row would write.
+        Only actual changes are listed; an empty list means the row
+        is a no-op (same values already on the transaction)."""
+        changes: list[str] = []
+        if "description" in u and txn.description != u["description"]:
+            changes.append(
+                f'description: "{txn.description}" → '
+                f'"{u["description"]}"'
+            )
+        if "notes" in u:
+            old = txn.notes or ""
+            new = u["notes"] or ""
+            if old != new:
+                changes.append(
+                    f'notes: "{old}" → "{new}"' if new
+                    else f'notes: "{old}" → (cleared)'
+                )
+        if "num" in u:
+            old = txn.num or ""
+            new = u["num"] or ""
+            if old != new:
+                changes.append(
+                    f'num: "{old}" → "{new}"' if new
+                    else f'num: "{old}" → (cleared)'
+                )
+        if "date" in u:
+            old = _post_date_as_date(txn)
+            if old != u["date"]:
+                changes.append(f"date: {old} → {u['date']}")
+        return changes
+
+    @staticmethod
     def _updates_envelope(updates: list[dict], by_key: dict) -> dict:
-        lines = ["guid\tstatus\tdescription\treason"]
+        lines = ["guid\tstatus\tdescription\tnum\treason"]
         for u in updates:
             r = by_key.get(u["guid"], {})
             lines.append(
                 f"{u['guid']}\t{r.get('status', '')}\t"
-                f"{r.get('description', '')}\t{r.get('reason', '')}"
+                f"{_tsv_cell(r.get('description', ''))}\t"
+                f"{_tsv_cell(r.get('num', ''))}\t"
+                f"{_tsv_cell(r.get('reason', ''))}"
             )
         return {"results": "\n".join(lines)}
+
+    @staticmethod
+    def _updates_dry_run_envelope(updates: list[dict], by_key: dict) -> dict:
+        """Rehearsal envelope: a summary header plus one row per
+        input guid with the old → new ``changes`` text. Nothing was
+        written — the statuses say ``would_update``/``unchanged``."""
+        lines = ["guid\tstatus\tchanges\treason"]
+        counts = {"would_update": 0, "unchanged": 0, "rejected": 0}
+        for u in updates:
+            r = by_key.get(u["guid"], {})
+            status = r.get("status", "")
+            if status in counts:
+                counts[status] += 1
+            lines.append(
+                f"{u['guid']}\t{status}\t"
+                f"{_tsv_cell(r.get('changes', ''))}\t"
+                f"{_tsv_cell(r.get('reason', ''))}"
+            )
+        summary = _dry_run_summary(
+            len(updates), "rows",
+            [("would_update", counts["would_update"]),
+             ("unchanged", counts["unchanged"]),
+             ("rejected", counts["rejected"])],
+            "Nothing was written.",
+        )
+        return {"dry_run": True, "summary": summary,
+                "results": "\n".join(lines)}
+
+    @staticmethod
+    def _splits_tsv(rows: list[dict]) -> str:
+        """Splits table for dry-run reporting: one row per split with
+        value/quantity/memo and reconcile state. Free text escaped
+        (``_tsv_cell``), so a multi-line memo can't shatter the row."""
+        lines = ["account\tvalue\tquantity\tmemo\treconcile_state"]
+        for r in rows:
+            lines.append(
+                f"{_tsv_cell(r.get('account', ''))}\t"
+                f"{_tsv_cell(r.get('value', ''))}\t"
+                f"{_tsv_cell(r.get('quantity', r.get('value', '')))}"
+                f"\t{_tsv_cell(r.get('memo', ''))}\t"
+                f"{_tsv_cell(r.get('reconcile_state', 'n'))}"
+            )
+        return "\n".join(lines)
 
     @staticmethod
     def _require_force_for_reconciled(
@@ -6429,6 +6551,7 @@ class CoreMixin:
         guid: str,
         splits: list[dict],
         force: bool = False,
+        dry_run: bool = False,
     ) -> dict:
         """Replace all splits in a transaction with a new set.
 
@@ -6448,10 +6571,14 @@ class CoreMixin:
                 reconciled split, or remove splits from lots.
                 Unchanged reconciled legs are preserved and need no
                 override.
+            dry_run: Validate and return the before/after splits
+                without touching the book.
 
         Returns:
             Thin dict with guid, status, previous_splits (audit
-            trail), and any warnings.
+            trail), and any warnings. A dry run returns
+            ``status: "would_replace"`` with the current and
+            proposed splits as TSV, and no previous_splits.
 
         Raises:
             ValueError: not found, voided, imbalance, unknown or
@@ -6468,7 +6595,7 @@ class CoreMixin:
         if total != Decimal("0"):
             raise ValueError(f"Splits do not balance: total is {total}")
 
-        with self.open(readonly=False) as book:
+        with self.open(readonly=dry_run) as book:
             warnings = []
 
             # 1. Find transaction
@@ -6485,7 +6612,11 @@ class CoreMixin:
 
             # Stage pre-replace state for the audit log (description/date
             # aren't changing but the REPLACE_SPLITS formatter wants them).
-            self._stage_audit_before(_transaction_to_dict(transaction))
+            # A rehearsal has nothing to stage.
+            if not dry_run:
+                self._stage_audit_before(
+                    _transaction_to_dict(transaction)
+                )
 
             # 3. Resolve and validate all accounts upfront
             resolved_accounts = []
@@ -6599,6 +6730,81 @@ class CoreMixin:
                     f"Removed splits from lots: {lot_info}. "
                     f"Cost basis tracking affected."
                 )
+
+            # 5a. Dry run: validate the would-be splits (quantity /
+            # sign / missing cross-currency quantity) and report the
+            # before → after without deleting or creating anything.
+            if dry_run:
+                after_validated: list[dict] = []
+                after_rows: list[dict] = []
+                for account, split_data in resolved_accounts:
+                    amount = _to_decimal(split_data["amount"])
+                    if account.commodity == transaction.currency:
+                        quantity = amount
+                    elif "quantity" in split_data:
+                        quantity = _to_decimal(split_data["quantity"])
+                        if quantity * amount < 0:
+                            raise ValueError(
+                                f"Split for '{account.fullname}': "
+                                f"quantity and value must have same "
+                                f"sign (got value={amount}, "
+                                f"quantity={quantity})"
+                            )
+                    else:
+                        raise ValueError(
+                            f"Split for '{account.fullname}' requires "
+                            f"'quantity' because account commodity "
+                            f"({account.commodity.mnemonic}) differs "
+                            f"from transaction currency "
+                            f"({transaction.currency.mnemonic})"
+                        )
+                    after_validated.append({
+                        "account": account,
+                        "value": amount,
+                        "quantity": quantity,
+                    })
+                    match = _claim(
+                        carryover, account.guid, amount, quantity,
+                    )
+                    after_rows.append({
+                        "account": account.fullname,
+                        "value": amount,
+                        "quantity": quantity,
+                        "memo": (
+                            split_data.get("memo")
+                            or (match["memo"] if match else "")
+                        ),
+                        "action": (
+                            split_data.get("action")
+                            or (match["action"] if match else "")
+                        ),
+                        "reconcile_state": (
+                            match["state"] if match else "n"
+                        ),
+                    })
+                warnings.extend(
+                    w["message"] for w in self._fx_sanity_warnings(
+                        book, after_validated, transaction.currency,
+                        transaction.post_date,
+                    )
+                )
+                short_guid = _unique_prefix(
+                    transaction.guid,
+                    (t.guid for t in book.transactions),
+                )
+                return {
+                    "dry_run": True,
+                    "guid": short_guid,
+                    "description": transaction.description,
+                    "date": (
+                        transaction.post_date.isoformat()
+                        if transaction.post_date else None
+                    ),
+                    "status": "would_replace",
+                    "before": self._splits_tsv(previous_splits),
+                    "after": self._splits_tsv(after_rows),
+                    "warnings": warnings,
+                }
 
             # 6. Delete existing splits
             for split in list(transaction.splits):

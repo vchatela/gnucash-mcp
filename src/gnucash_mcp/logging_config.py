@@ -790,6 +790,18 @@ def _fmt_transaction_create_batch(entry: dict) -> list[str]:
     created = [r for r in results if r.get("status") == "created"]
     rejected = [r for r in results if r.get("status") == "rejected"]
 
+    # A rehearsal must not read as a batch that created nothing
+    # (same honesty rule as PAY INVOICE / ENTER STATEMENT dry runs).
+    if after.get("dry_run") or params.get("dry_run"):
+        lines = [
+            f"{time_part}  CREATE TRANSACTIONS (batch, dry run)  "
+            f"{len(results)} rows"
+        ]
+        summary = (after.get("summary") or "").replace("\n", " ")
+        if summary:
+            lines.append(f"{_INDENT}{summary}")
+        return lines
+
     lines = [
         f"{time_part}  CREATE TRANSACTIONS (batch)  "
         f"{len(created)} created, {len(rejected)} rejected"
@@ -805,6 +817,8 @@ def _fmt_transaction_create_batch(entry: dict) -> list[str]:
         lines.append(
             f'{_INDENT}CREATE  guid:{guid}  "{desc}" ({when})'
         )
+        if src.get("num"):
+            lines.append(f"{_INDENT_SPLITS}num: {src['num']}")
         if src.get("notes"):
             lines.append(f"{_INDENT_SPLITS}notes: {src['notes']}")
         reason = r.get("reason", "")
@@ -835,10 +849,27 @@ def _fmt_transaction_update_batch(entry: dict) -> list[str]:
         (t.get("guid") or ""): t
         for t in before.get("transactions") or []
     }
+    after = entry.get("after_state") or {}
     try:
         rows = _parse_update_tsv(params.get("updates") or "")
     except ValueError:
         rows = []
+
+    if after.get("dry_run") or params.get("dry_run"):
+        lines = [
+            f"{time_part}  UPDATE TRANSACTIONS (batch, dry run)  "
+            f"{len(rows)} rows"
+        ]
+        for r in _parse_audit_tsv_rows(after.get("results") or "")[:15]:
+            lines.append(
+                f"{_INDENT}guid:{r.get('guid', '')}  "
+                f"{r.get('status', '')}  {r.get('changes', '')}"
+                f"{('  ' + r['reason']) if r.get('reason') else ''}"
+            )
+        if len(rows) > 15:
+            lines.append(f"{_INDENT}... and {len(rows) - 15} more")
+        return lines
+
     lines = [
         f"{time_part}  UPDATE TRANSACTIONS (batch)  {len(rows)} rows"
     ]
@@ -858,6 +889,9 @@ def _fmt_transaction_update_batch(entry: dict) -> list[str]:
         if "notes" in r:
             old_n = old.get("notes") or "(none)"
             parts.append(f"Notes: {old_n} → {r['notes']}")
+        if "num" in r:
+            old_num = old.get("num") or "(none)"
+            parts.append(f"Num: {old_num} → {r['num']}")
         if "date" in r:
             old_dt = old.get("date", "")
             parts.append(f"Date: {old_dt} → {r['date']}")
@@ -870,13 +904,30 @@ def _fmt_transaction_update_batch(entry: dict) -> list[str]:
 def _fmt_transaction_void(entry: dict) -> list[str]:
     time_part = _extract_time(entry)
     params = entry.get("params") or {}
+    after = entry.get("after_state") or {}
     before = entry.get("before_state")
     guid = _transaction_guid(entry)
+    dry = bool(after.get("dry_run") or params.get("dry_run"))
 
     lines = [
-        f"{time_part}  VOID TRANSACTION  guid:{guid}",
+        f"{time_part}  VOID TRANSACTION{' (dry run)' if dry else ''}  "
+        f"guid:{guid}",
         f'{_INDENT}Reason: "{params.get("reason", "")}"',
     ]
+    if dry:
+        tx = after.get("transaction") or {}
+        if tx:
+            lines.append(
+                f'{_INDENT}Would void: "{tx.get("description", "")}" '
+                f'({tx.get("date", "")})'
+            )
+            if tx.get("splits"):
+                lines.append(
+                    _format_splits_text(tx["splits"], _INDENT_SPLITS)
+                )
+        if after.get("warning"):
+            lines.append(f"{_INDENT}Warning: {after['warning']}")
+        return lines
     if before:
         desc = before.get("description", "")
         date_str = before.get("date", "")
@@ -943,8 +994,15 @@ def _fmt_transaction_replace_splits(entry: dict) -> list[str]:
     time_part = _extract_time(entry)
     after = entry.get("after_state") or {}
     guid = _transaction_guid(entry)
+    dry = bool(
+        after.get("dry_run")
+        or (entry.get("params") or {}).get("dry_run")
+    )
 
-    lines = [f"{time_part}  REPLACE SPLITS  guid:{guid}"]
+    lines = [
+        f"{time_part}  REPLACE SPLITS{' (dry run)' if dry else ''}  "
+        f"guid:{guid}"
+    ]
 
     # description / date don't change on this op, but show them from
     # before_state so a reviewer has context for which transaction.
@@ -952,6 +1010,13 @@ def _fmt_transaction_replace_splits(entry: dict) -> list[str]:
     date_str = _resolve_entry_field(entry, "date") or ""
     if desc or date_str:
         lines.append(f'{_INDENT}"{desc}" ({date_str})')
+
+    if dry:
+        if after.get("status"):
+            lines.append(f"{_INDENT}status: {after['status']}")
+        for w in after.get("warnings", []) or []:
+            lines.append(f"{_INDENT}Warning: {w}")
+        return lines
 
     # previous_splits is the piece the LLM doesn't already know.
     prev_splits = after.get("previous_splits", [])
