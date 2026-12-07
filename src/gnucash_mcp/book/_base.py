@@ -609,6 +609,8 @@ def _transaction_to_dict(
             for s in transaction.splits
         ],
     }
+    if transaction.num:
+        result["num"] = transaction.num
     if transaction.notes:
         result["notes"] = transaction.notes
     return result

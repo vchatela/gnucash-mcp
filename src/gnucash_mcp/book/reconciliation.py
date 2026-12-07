@@ -503,7 +503,9 @@ class ReconciliationMixin:
                 "status": "reconciled",
             }
 
-    def void_transaction(self, guid: str, reason: str) -> dict:
+    def void_transaction(
+        self, guid: str, reason: str, dry_run: bool = False,
+    ) -> dict:
         """Void a transaction (proper accounting void, not delete).
 
         Preserves the transaction for audit, zeroes the split
@@ -518,6 +520,8 @@ class ReconciliationMixin:
         Args:
             guid: Transaction GUID to void.
             reason: Required for the audit trail.
+            dry_run: Validate and report what would be voided,
+                writing nothing (status ``would_void``).
 
         Raises:
             ValueError: If transaction not found or already voided.
@@ -536,7 +540,7 @@ class ReconciliationMixin:
                 f"reason; keep detailed context outside the book."
             )
 
-        with self.open(readonly=False) as book:
+        with self.open(readonly=dry_run) as book:
             transaction = self._find_transaction(book, guid)
             if not transaction:
                 raise ValueError(f"Transaction not found: {guid}")
@@ -552,9 +556,44 @@ class ReconciliationMixin:
                 if s.reconcile_state == "y"
             })
 
+            void_warning = ""
+            if reconciled_accounts:
+                void_warning = (
+                    f"Voiding this transaction will zero "
+                    f"{len(reconciled_accounts)} reconciled "
+                    f"account(s): {', '.join(reconciled_accounts)}. "
+                    f"The reconciled balance for these accounts no "
+                    f"longer matches the cleared statement."
+                )
+
             # Stage pre-void state — the VOID formatter renders "Was:
             # description (date)" plus the original splits from it.
-            self._stage_audit_before(_transaction_to_dict(transaction))
+            # A rehearsal has nothing to stage.
+            if not dry_run:
+                self._stage_audit_before(
+                    _transaction_to_dict(transaction)
+                )
+
+            if dry_run:
+                short_guid = _unique_prefix(
+                    transaction.guid,
+                    (t.guid for t in book.transactions),
+                )
+                result = {
+                    "dry_run": True,
+                    "guid": short_guid,
+                    "description": transaction.description,
+                    "date": (
+                        transaction.post_date.isoformat()
+                        if transaction.post_date else None
+                    ),
+                    "void_reason": reason,
+                    "status": "would_void",
+                    "transaction": _transaction_to_dict(transaction),
+                }
+                if void_warning:
+                    result["warning"] = void_warning
+                return result
 
             # tz-aware local time (audit-log convention) — a naive
             # datetime.now() means different absolute times across

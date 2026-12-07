@@ -224,8 +224,9 @@ _BATCH_LEGACY_GROUP = ("amount", "account")
 def _batch_tsv_layout(header_line: str) -> dict:
     """Column layout of a batch-entry TSV, derived from its header.
 
-    Fixed prefix ``ref, date, description``, an optional ``notes``
-    column, then split columns. The split-group field sequence is
+    Fixed prefix ``ref, date, description``, optional per-transaction
+    ``num`` / ``notes`` / ``cur`` columns, then split columns. The
+    split-group field sequence is
     whatever the header's FIRST group declares (``amt, acct`` pairs;
     ``amt, acct, memo`` triples; ``amt, acct, qty``;
     ``amt, acct, memo, qty`` — in any intra-group order): the header
@@ -238,12 +239,12 @@ def _batch_tsv_layout(header_line: str) -> dict:
     decimal error on whatever landed in an amount slot (bookkeeper
     finding, 1.4.1 validation round).
 
-    Returns ``{"has_notes": bool, "has_cur": bool, "notes_idx":
-    int | None, "cur_idx": int | None, "fixed": int, "group":
-    tuple[str, ...]}`` with ``group`` in canonical names
-    (``amount`` / ``account`` / ``memo`` / ``quantity``).
-    ``fixed`` is the count of fixed-prefix columns; split cells
-    start there.
+    Returns ``{"has_notes": bool, "has_cur": bool, "has_num": bool,
+    "notes_idx": int | None, "cur_idx": int | None, "num_idx":
+    int | None, "fixed": int, "group": tuple[str, ...]}`` with
+    ``group`` in canonical names (``amount`` / ``account`` /
+    ``memo`` / ``quantity``). ``fixed`` is the count of fixed-prefix
+    columns; split cells start there.
 
     Raises ValueError naming the offending column on any unknown
     token, a wrong fixed prefix, or a first group missing
@@ -262,33 +263,40 @@ def _batch_tsv_layout(header_line: str) -> dict:
             f"— got {', '.join(raw_tokens[:3]) or '(empty header)'}"
         )
     # Optional per-transaction fixed columns after description, in
-    # either order: ``notes`` and ``cur`` (row's transaction
-    # currency). Exactly ``cur`` — "currency" stays an unknown
-    # token so the typo'd-split-column rejection story
-    # ("currency2") is unchanged.
+    # any order: ``num`` (GnuCash's transaction number), ``notes``
+    # and ``cur`` (row's transaction currency). Exactly ``cur`` —
+    # "currency" stays an unknown token so the typo'd-split-column
+    # rejection story ("currency2") is unchanged.
     notes_idx: int | None = None
     cur_idx: int | None = None
+    num_idx: int | None = None
     start = 3
-    while start < len(tokens) and tokens[start] in ("notes", "cur"):
+    while start < len(tokens) and tokens[start] in ("num", "notes", "cur"):
         name = tokens[start]
-        if (name == "notes" and notes_idx is not None) or (
-            name == "cur" and cur_idx is not None
+        if (
+            (name == "notes" and notes_idx is not None)
+            or (name == "cur" and cur_idx is not None)
+            or (name == "num" and num_idx is not None)
         ):
             raise ValueError(
                 f"duplicate {name!r} column in batch header"
             )
         if name == "notes":
             notes_idx = start
-        else:
+        elif name == "cur":
             cur_idx = start
+        else:
+            num_idx = start
         start += 1
     has_notes = notes_idx is not None
 
     layout_fixed = {
         "has_notes": has_notes,
         "has_cur": cur_idx is not None,
+        "has_num": num_idx is not None,
         "notes_idx": notes_idx,
         "cur_idx": cur_idx,
+        "num_idx": num_idx,
         "fixed": start,
     }
 
@@ -298,8 +306,8 @@ def _batch_tsv_layout(header_line: str) -> dict:
         if name is None:
             raise ValueError(
                 f"unrecognized column {raw!r} in batch header — "
-                f"columns are ref, date, description, notes, cur, "
-                f"then amt, acct, memo, qty split groups"
+                f"columns are ref, date, description, num, notes, "
+                f"cur, then amt, acct, memo, qty split groups"
             )
         canonical.append(name)
 
@@ -1060,25 +1068,25 @@ def _paginate(
 
 # ── Batch transaction-update TSV ──────────────────────────────────
 
-_UPDATE_TSV_FIELDS = ("description", "notes", "date")
+_UPDATE_TSV_FIELDS = ("description", "notes", "date", "num")
 
 
 def _parse_update_tsv(tsv: str) -> list[dict]:
     """``update_transactions`` TSV → row dicts.
 
     Header: ``guid`` then any of ``description``, ``notes``,
-    ``date`` (at least one, any order, no repeats), plus an
+    ``date``, ``num`` (at least one, any order, no repeats), plus an
     optional ``clear`` column; unknown tokens reject by name. An
     EMPTY cell leaves that field unchanged — the key is simply
     absent from the row dict.
 
     ``clear`` is the explicit opt-in that empty-cell-means-
     unchanged deliberately forecloses: its cell holds
-    comma-separated field names (``description`` and/or ``notes``)
-    to blank on that row, emitted as ``""`` values (the book layer
-    already treats empty as clear). ``date`` is not clearable —
-    transactions must have one. A row that both sets and clears
-    the same field is contradictory and rejects.
+    comma-separated field names (``description``, ``notes`` and/or
+    ``num``) to blank on that row, emitted as ``""`` values (the
+    book layer already treats empty as clear). ``date`` is not
+    clearable — transactions must have one. A row that both sets
+    and clears the same field is contradictory and rejects.
 
     ``date`` stays an ISO string here (the tool layer parses; the
     audit display reuses this parser and wants text). Shared with
@@ -1099,7 +1107,7 @@ def _parse_update_tsv(tsv: str) -> list[dict]:
     if not fields:
         raise ValueError(
             "updates header needs at least one field column "
-            "(description, notes, date) or a clear column"
+            "(description, notes, date, num) or a clear column"
         )
     seen: set = set()
     for tok in fields:
@@ -1107,7 +1115,7 @@ def _parse_update_tsv(tsv: str) -> list[dict]:
             raise ValueError(
                 f"unrecognized column {tok!r} in updates header — "
                 f"columns are guid, then description, notes, date, "
-                f"and optionally clear"
+                f"num, and optionally clear"
             )
         if tok in seen:
             raise ValueError(f"duplicate {tok!r} column in updates header")
@@ -1136,10 +1144,10 @@ def _parse_update_tsv(tsv: str) -> list[dict]:
                     f"row {i}: 'date' is not clearable — every "
                     f"transaction needs a posting date"
                 )
-            if name not in ("description", "notes"):
+            if name not in ("description", "notes", "num"):
                 raise ValueError(
                     f"row {i}: unknown field {name!r} in clear cell "
-                    f"— clearable fields are description, notes"
+                    f"— clearable fields are description, notes, num"
                 )
             if name in row:
                 raise ValueError(

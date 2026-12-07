@@ -7820,6 +7820,67 @@ class TestReplaceSplits:
                 ],
             )
 
+    def test_dry_run_reports_before_and_after_without_writing(
+        self, test_book: Path,
+    ):
+        """The rehearsal returns both split tables and the status,
+        and leaves the book byte-for-byte as it was."""
+        gc_book = GnuCashBook(str(test_book))
+        transactions = gc_book.search_transactions(
+            "Weekly Groceries", compact=False,
+        )["transactions"]
+        guid = transactions[0]["guid"]
+        before = gc_book.get_transaction(guid)["splits"]
+
+        result = gc_book.replace_splits(
+            guid=guid,
+            splits=[
+                {"account": "Expenses:Groceries", "amount": "120.00",
+                 "memo": "corrected"},
+                {"account": "Assets:Checking", "amount": "-120.00"},
+            ],
+            dry_run=True,
+        )
+        assert result["dry_run"] is True
+        assert result["status"] == "would_replace"
+        assert "150" in result["before"]
+        assert "120" in result["after"]
+        assert "corrected" in result["after"]
+        assert "previous_splits" not in result
+
+        # Nothing was replaced: same split values, same memos.
+        assert gc_book.get_transaction(guid)["splits"] == before
+
+    def test_dry_run_still_gates_reconciled_splits_without_force(
+        self, test_book: Path,
+    ):
+        """A dry run is a rehearsal of the SAME call — the
+        reconciled-split force gate applies, so the card can't
+        promise a write the real call would refuse."""
+        gc_book = GnuCashBook(str(test_book))
+        transactions = gc_book.search_transactions(
+            "Weekly Groceries", compact=False,
+        )["transactions"]
+        guid = transactions[0]["guid"]
+        with gc_book.open(readonly=False) as book:
+            txn = next(
+                t for t in book.transactions
+                if t.guid.startswith(guid[:8])
+            )
+            for split in txn.splits:
+                split.reconcile_state = "y"
+            book.save()
+
+        with pytest.raises(ValueError, match="reconciled splits"):
+            gc_book.replace_splits(
+                guid=guid,
+                splits=[
+                    {"account": "Expenses:Groceries", "amount": "120.00"},
+                    {"account": "Assets:Checking", "amount": "-120.00"},
+                ],
+                dry_run=True,
+            )
+
 
 class TestSetReconcileState:
     """Tests for set_reconcile_state method."""
@@ -8462,6 +8523,61 @@ class TestVoidTransaction:
         for split in voided["splits"]:
             assert split["value"] == "0"
             assert split["reconcile_state"] == "v"
+
+    def test_void_dry_run_reports_transaction_without_writing(
+        self, test_book: Path,
+    ):
+        gc_book = GnuCashBook(str(test_book))
+        transactions = gc_book.list_transactions(
+            compact=False,
+        )["transactions"]
+        guid = transactions[0]["guid"]
+        before = gc_book.get_transaction(guid)
+
+        result = gc_book.void_transaction(
+            guid, reason="Entered in error", dry_run=True,
+        )
+        assert result["dry_run"] is True
+        assert result["status"] == "would_void"
+        assert result["void_reason"] == "Entered in error"
+        assert result["transaction"]["description"] == before["description"]
+        # The rehearsal echoes the transaction as it stands (full
+        # GUIDs — it is the book layer's own serializer, not a
+        # short-form read); values/accounts must match.
+        assert [
+            (s["account"], s["value"], s["reconcile_state"])
+            for s in result["transaction"]["splits"]
+        ] == [
+            (s["account"], s["value"], s["reconcile_state"])
+            for s in before["splits"]
+        ]
+
+        # Nothing was written: same split values, same reconcile state.
+        assert gc_book.get_transaction(guid)["splits"] == before["splits"]
+
+    def test_void_dry_run_reports_reconciled_warning(
+        self, test_book: Path,
+    ):
+        gc_book = GnuCashBook(str(test_book))
+        transactions = gc_book.list_transactions(
+            compact=False,
+        )["transactions"]
+        guid = transactions[0]["guid"]
+        with gc_book.open(readonly=False) as book:
+            txn = next(
+                t for t in book.transactions
+                if t.guid.startswith(guid[:8])
+            )
+            txn.splits[0].reconcile_state = "y"
+            book.save()
+
+        result = gc_book.void_transaction(
+            guid, reason="test", dry_run=True,
+        )
+        assert "reconciled" in result["warning"]
+        assert gc_book.get_transaction(guid)["splits"][0][
+            "reconcile_state"
+        ] == "y"
 
     def test_void_transaction_warns_on_reconciled_splits(
         self, test_book: Path,
@@ -12815,6 +12931,71 @@ class TestUpdateTransactionsTsv:
             "guid\tdescription\tnotes\nabc123\t\tonly notes"
         )
         assert rows[0] == {"guid": "abc123", "notes": "only notes"}
+
+    def test_num_sets_and_clears(self, test_book: Path):
+        """``num`` is GnuCash's transaction number — settable, and
+        clearable through the same explicit ``clear`` opt-in as the
+        other text fields."""
+        gc = GnuCashBook(str(test_book))
+        a, _b = self._two(gc)
+        env = gc.update_transactions([{"guid": a, "num": "CR-42"}])
+        rows = {r["guid"]: r for r in _parse_results_tsv(env["results"])}
+        assert rows[a]["status"] == "updated"
+        assert rows[a]["num"] == "CR-42"
+        assert gc.get_transaction(a)["num"] == "CR-42"
+
+        env = gc.update_transactions([{"guid": a, "num": ""}])
+        rows = {r["guid"]: r for r in _parse_results_tsv(env["results"])}
+        assert rows[a]["status"] == "updated"
+        assert "num" not in gc.get_transaction(a)
+
+    def test_num_tsv_parser_contract(self):
+        from gnucash_mcp._format import _parse_update_tsv
+
+        [row] = _parse_update_tsv("guid\tnum\nabc\tCR-42")
+        assert row == {"guid": "abc", "num": "CR-42"}
+        [row] = _parse_update_tsv("guid\tclear\nabc\tnum")
+        assert row == {"guid": "abc", "num": ""}
+
+    def test_dry_run_reports_changes_and_writes_nothing(
+        self, test_book: Path,
+    ):
+        """A rehearsal lists old → new per field and leaves every
+        transaction untouched — including the num it would set."""
+        gc = GnuCashBook(str(test_book))
+        a, b = self._two(gc)
+        env = gc.update_transactions([
+            {"guid": a, "description": "PayPal Credit Payment",
+             "num": "CR-42"},
+            {"guid": b, "notes": "original note"},
+        ], dry_run=True)
+        assert env["dry_run"] is True
+        assert env["summary"].startswith("Dry run: 2 rows")
+        rows = {r["guid"]: r for r in _parse_results_tsv(env["results"])}
+        assert rows[a]["status"] == "would_update"
+        assert "description" in rows[a]["changes"]
+        assert "num" in rows[a]["changes"]
+        assert rows[b]["status"] == "unchanged"
+        assert rows[b]["changes"] == ""
+
+        untouched = gc.get_transaction(a)
+        assert untouched["description"] == "PayPal Instant Transfer (investigate)"
+        assert "num" not in untouched
+        assert gc.get_transaction(b)["notes"] == "original note"
+
+    def test_dry_run_abort_marks_batch_aborted(self, test_book: Path):
+        gc = GnuCashBook(str(test_book))
+        a, _b = self._two(gc)
+        env = gc.update_transactions([
+            {"guid": "deadbeef00000000", "num": "X"},
+            {"guid": a, "num": "CR-42"},
+        ], dry_run=True)
+        rows = _parse_results_tsv(env["results"])
+        assert all(r["status"] == "rejected" for r in rows)
+        assert {
+            r["reason"] for r in rows
+        } == {"Transaction not found: deadbeef00000000", "batch_aborted"}
+        assert "num" not in gc.get_transaction(a)
 
 
 class TestFrequentAccounts:

@@ -650,8 +650,14 @@ class TestGetServerConfig:
 
     @pytest.fixture(autouse=True)
     def save_and_restore_state(self):
-        """Save server state before test, restore after."""
+        """Start from a clean state, restore the previous one after.
+
+        Clearing matters under pytest-xdist: another test in the same
+        worker can leave ``book_is_uri`` / ``book_paths`` behind, which
+        would add diagnostic lines these five-field assertions don't
+        expect (a 6 == 5 flake seen on the 3.13 job)."""
         original = dict(_server_state)
+        _server_state.clear()
         yield
         _server_state.clear()
         _server_state.update(original)
