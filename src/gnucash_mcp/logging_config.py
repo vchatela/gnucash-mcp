@@ -631,9 +631,9 @@ def _parse_batch_submission(tsv: str) -> dict:
         # Malformed extension header — the write path rejected the
         # whole submission; render rows in the legacy shape.
         layout = {
-            "has_notes": False, "has_cur": False,
-            "notes_idx": None, "cur_idx": None, "fixed": 3,
-            "group": _BATCH_LEGACY_GROUP,
+            "has_notes": False, "has_cur": False, "has_num": False,
+            "notes_idx": None, "cur_idx": None, "num_idx": None,
+            "fixed": 3, "group": _BATCH_LEGACY_GROUP,
         }
     fixed = layout["fixed"]
     for ln in lines[1:]:
@@ -649,6 +649,9 @@ def _parse_batch_submission(tsv: str) -> dict:
         entry = {
             "description": f[2], "date": f[1].strip(), "splits": splits,
         }
+        nui = layout.get("num_idx")
+        if nui is not None and len(f) > nui and f[nui].strip():
+            entry["num"] = f[nui].strip()
         ni = layout["notes_idx"]
         if ni is not None and len(f) > ni and f[ni].strip():
             entry["notes"] = f[ni].strip()

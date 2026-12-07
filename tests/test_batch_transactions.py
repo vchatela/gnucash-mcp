@@ -997,6 +997,15 @@ class TestBatchCurColumn:
         )
         assert parsed["1"]["currency"] == "USD"
 
+    def test_audit_submission_parse_carries_num(self):
+        from gnucash_mcp.logging_config import _parse_batch_submission
+        parsed = _parse_batch_submission(
+            "ref\tdate\tdescription\tnum\tamt1\tacct1\tamt2\tacct2\n"
+            "1\t2026-09-12\tRefund\tCR-42\t18.74\tAssets:Checking"
+            "\t-18.74\tExpenses:Groceries"
+        )
+        assert parsed["1"]["num"] == "CR-42"
+
     def test_cross_currency_coincidence_is_nonblocking_and_labeled(
         self, multi_currency_book,
     ):
